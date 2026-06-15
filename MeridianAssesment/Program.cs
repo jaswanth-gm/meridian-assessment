@@ -52,7 +52,7 @@ internal sealed class LayerOneApp
         try
         {
             var config = LoadConfig();
-            using var client = CreateHttpClient(config);
+            using var client = CreateHttpClient(config, includeAuthorization: false);
 
             using var response = await client.GetAsync("api/v1/health");
             var body = await response.Content.ReadAsStringAsync();
@@ -245,14 +245,14 @@ internal sealed class LayerOneApp
         return ".bin";
     }
 
-    private static HttpClient CreateHttpClient(AppConfig config)
+    private static HttpClient CreateHttpClient(AppConfig config, bool includeAuthorization = true)
     {
         var client = new HttpClient
         {
             BaseAddress = new Uri(config.BaseUrl)
         };
 
-        if (!string.IsNullOrWhiteSpace(config.ApiKey))
+        if (includeAuthorization && !string.IsNullOrWhiteSpace(config.ApiKey))
         {
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
         }
