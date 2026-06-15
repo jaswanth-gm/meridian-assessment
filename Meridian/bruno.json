@@ -1,0 +1,9 @@
+{
+  "version": "1",
+  "name": "Meridian",
+  "type": "collection",
+  "ignore": [
+    "node_modules",
+    ".git"
+  ]
+}
