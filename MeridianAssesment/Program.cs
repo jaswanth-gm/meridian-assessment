@@ -93,38 +93,81 @@ internal sealed class LayerOneApp
             Console.WriteLine($"Base URL: {config.BaseUrl}");
             Console.WriteLine($"Dataset endpoint: {config.DatasetPath}");
 
-            using var response = await client.GetAsync(config.DatasetPath, HttpCompletionOption.ResponseHeadersRead);
-            if (!response.IsSuccessStatusCode)
+            var allRecords = new List<string>();
+            var page = 1;
+            var pageSize = 25;
+            var pageCount = 0;
+            HttpStatusCode finalStatusCode = HttpStatusCode.OK;
+
+            while (true)
             {
-                await PrintErrorEnvelopeAsync(response);
-                await AppendAttemptLogAsync(
-                    config.OutputRoot,
-                    AttemptLogEntry.FromResponse("layer1", config.DatasetPath, startedUtc, response));
-                return 1;
+                var pagedPath = $"{config.DatasetPath}?page={page}&page_size={pageSize}";
+                using var response = await GetWithRateLimitRetryAsync(client, pagedPath);
+                finalStatusCode = response.StatusCode;
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    await PrintErrorEnvelopeAsync(response);
+                    await AppendAttemptLogAsync(
+                        config.OutputRoot,
+                        AttemptLogEntry.FromResponse("layer1", pagedPath, startedUtc, response));
+                    return 1;
+                }
+
+                var payloadBytes = await response.Content.ReadAsByteArrayAsync();
+                var datasetPage = ParseDatasetPage(payloadBytes, pagedPath);
+
+                if (datasetPage.Data.Count == 0)
+                {
+                    throw new InvalidOperationException($"Endpoint '{pagedPath}' returned an empty data page unexpectedly.");
+                }
+
+                allRecords.AddRange(datasetPage.Data);
+                pageCount++;
+
+                if (!datasetPage.HasMore)
+                {
+                    break;
+                }
+
+                page = datasetPage.Page + 1;
+                pageSize = datasetPage.PageSize;
             }
 
-            var payloadBytes = await response.Content.ReadAsByteArrayAsync();
             var outputDirectory = Path.GetFullPath(config.OutputRoot);
             Directory.CreateDirectory(outputDirectory);
 
-            var contentType = response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
-            var extension = ResolveFileExtension(contentType);
-            var datasetFilePath = Path.Combine(outputDirectory, $"dataset{extension}");
-            await File.WriteAllBytesAsync(datasetFilePath, payloadBytes);
+            var datasetArtifact = new LayerOneDatasetArtifact(
+                allRecords.Count,
+                pageCount,
+                allRecords);
 
-            var proof = CreateProof(config.DatasetPath, contentType, payloadBytes);
+            var datasetFilePath = Path.Combine(outputDirectory, "dataset.json");
+            var datasetJson = JsonSerializer.Serialize(datasetArtifact, JsonOptions);
+            await File.WriteAllTextAsync(datasetFilePath, datasetJson, Encoding.UTF8);
+
+            var proof = CreateProof(config.DatasetPath, datasetArtifact);
             var proofPath = Path.Combine(outputDirectory, "layer1-proof.json");
             var proofJson = JsonSerializer.Serialize(proof, JsonOptions);
             await File.WriteAllTextAsync(proofPath, proofJson, Encoding.UTF8);
 
             await AppendAttemptLogAsync(
                 config.OutputRoot,
-                AttemptLogEntry.FromResponse("layer1", config.DatasetPath, startedUtc, response));
+                new AttemptLogEntry(
+                    startedUtc,
+                    "layer1",
+                    config.DatasetPath,
+                    (int)finalStatusCode,
+                    null,
+                    null,
+                    null));
 
             Console.WriteLine($"Saved dataset: {datasetFilePath}");
             Console.WriteLine($"Saved proof:   {proofPath}");
-            Console.WriteLine($"SHA-256:       {proof.Sha256}");
-            Console.WriteLine($"Byte count:    {proof.ByteCount}");
+            Console.WriteLine($"Records:       {proof.RecordCount}");
+            Console.WriteLine($"Pages:         {proof.PageCount}");
+            Console.WriteLine($"SHA-256 raw:   {proof.DecodedSha256}");
+            Console.WriteLine($"SHA-256 json:  {proof.CanonicalJsonSha256}");
 
             return 0;
         }
@@ -181,6 +224,45 @@ internal sealed class LayerOneApp
         }
     }
 
+    private static async Task<HttpResponseMessage> GetWithRateLimitRetryAsync(HttpClient client, string path)
+    {
+        const int maxAttempts = 5;
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            var response = await client.GetAsync(path, HttpCompletionOption.ResponseHeadersRead);
+            if (response.StatusCode != HttpStatusCode.TooManyRequests)
+            {
+                return response;
+            }
+
+            if (attempt == maxAttempts)
+            {
+                return response;
+            }
+
+            var delay = ResolveRetryDelay(response);
+            response.Dispose();
+            await Task.Delay(delay);
+        }
+
+        throw new InvalidOperationException("Retry logic ended unexpectedly.");
+    }
+
+    private static TimeSpan ResolveRetryDelay(HttpResponseMessage response)
+    {
+        if (response.Headers.TryGetValues("Retry-After", out var values))
+        {
+            var first = values.FirstOrDefault();
+            if (int.TryParse(first, out var seconds) && seconds > 0)
+            {
+                return TimeSpan.FromSeconds(seconds);
+            }
+        }
+
+        return TimeSpan.FromSeconds(1);
+    }
+
     private static async Task PrintErrorEnvelopeAsync(HttpResponseMessage response)
     {
         var body = await response.Content.ReadAsStringAsync();
@@ -208,16 +290,45 @@ internal sealed class LayerOneApp
         Console.Error.WriteLine($"{prefix} Body: {body}");
     }
 
-    private static LayerOneProof CreateProof(string endpoint, string contentType, byte[] payload)
+    private static DatasetPage ParseDatasetPage(byte[] payload, string endpoint)
     {
-        var hash = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+        using var document = JsonDocument.Parse(payload);
+        var root = document.RootElement;
+
+        if (!root.TryGetProperty("data", out var dataElement) || dataElement.ValueKind != JsonValueKind.Array)
+        {
+            throw new InvalidOperationException($"Endpoint '{endpoint}' is missing a valid 'data' array.");
+        }
+
+        var data = dataElement.EnumerateArray()
+            .Where(element => element.ValueKind == JsonValueKind.String)
+            .Select(element => element.GetString()!)
+            .ToList();
+
+        var hasMore = root.TryGetProperty("has_more", out var hasMoreElement) && hasMoreElement.GetBoolean();
+        var page = root.TryGetProperty("page", out var pageElement) ? pageElement.GetInt32() : 1;
+        var pageSize = root.TryGetProperty("page_size", out var pageSizeElement) ? pageSizeElement.GetInt32() : data.Count;
+        var total = root.TryGetProperty("total", out var totalElement) ? totalElement.GetInt32() : data.Count;
+
+        return new DatasetPage(data, hasMore, page, pageSize, total);
+    }
+
+    private static LayerOneProof CreateProof(string endpoint, LayerOneDatasetArtifact dataset)
+    {
+        var decodedBytes = dataset.Data.SelectMany(Convert.FromBase64String).ToArray();
+        var decodedHash = Convert.ToHexString(SHA256.HashData(decodedBytes)).ToLowerInvariant();
+
+        var canonicalJsonBytes = JsonSerializer.SerializeToUtf8Bytes(dataset, new JsonSerializerOptions { WriteIndented = false });
+        var canonicalJsonHash = Convert.ToHexString(SHA256.HashData(canonicalJsonBytes)).ToLowerInvariant();
 
         return new LayerOneProof(
             DateTimeOffset.UtcNow,
             endpoint,
-            payload.LongLength,
-            hash,
-            contentType);
+            dataset.RecordCount,
+            dataset.PageCount,
+            decodedBytes.LongLength,
+            decodedHash,
+            canonicalJsonHash);
     }
 
     private static async Task AppendAttemptLogAsync(string outputRoot, AttemptLogEntry entry)
@@ -263,12 +374,26 @@ internal sealed class LayerOneApp
 
 internal sealed record AppConfig(string BaseUrl, string ApiKey, string DatasetPath, string OutputRoot);
 internal sealed record ErrorEnvelope(string? Error);
+internal sealed record DatasetPage(
+    IReadOnlyList<string> Data,
+    bool HasMore,
+    int Page,
+    int PageSize,
+    int Total);
+
+internal sealed record LayerOneDatasetArtifact(
+    int RecordCount,
+    int PageCount,
+    IReadOnlyList<string> Data);
+
 internal sealed record LayerOneProof(
     DateTimeOffset CapturedAtUtc,
     string Endpoint,
-    long ByteCount,
-    string Sha256,
-    string ContentType);
+    int RecordCount,
+    int PageCount,
+    long DecodedByteCount,
+    string DecodedSha256,
+    string CanonicalJsonSha256);
 
 internal sealed record AttemptLogEntry(
     DateTimeOffset TimestampUtc,
