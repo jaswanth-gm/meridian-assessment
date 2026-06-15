@@ -1,0 +1,15 @@
+meta {
+  name: test
+  type: http
+  seq: 4
+}
+
+get {
+  url: https://ca-seassessment-api-dev.happywater-190f264d.northcentralus.azurecontainerapps.io/api/v1/dataset
+  body: none
+  auth: inherit
+}
+
+headers {
+  Authorization: Bearer {{API_KEY}}
+}

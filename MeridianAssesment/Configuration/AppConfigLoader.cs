@@ -9,6 +9,7 @@ internal sealed class AppConfigLoader : IAppConfigLoader
 {
     private const string DefaultBaseUrl = "https://ca-seassessment-api-dev.happywater-190f264d.northcentralus.azurecontainerapps.io";
     private const string DefaultDatasetPath = "api/v1/layer1";
+    private const string DefaultLayerTwoOutputRoot = "artifacts/layer2";
 
     public AppConfig Load()
     {
@@ -39,11 +40,23 @@ internal sealed class AppConfigLoader : IAppConfigLoader
             outputRoot = Path.Combine("artifacts", "layer1");
         }
 
+        var layerTwoKey = Environment.GetEnvironmentVariable("ASSESSMENT_LAYER2_KEY")?.Trim() ?? string.Empty;
+        var layerTwoKeyPath = Environment.GetEnvironmentVariable("ASSESSMENT_LAYER2_KEY_PATH")?.Trim() ?? string.Empty;
+
+        var layerTwoOutputRoot = Environment.GetEnvironmentVariable("ASSESSMENT_LAYER2_OUTPUT_ROOT")?.Trim();
+        if (string.IsNullOrWhiteSpace(layerTwoOutputRoot))
+        {
+            layerTwoOutputRoot = DefaultLayerTwoOutputRoot;
+        }
+
         return new AppConfig(
             normalizedBaseUri.ToString().TrimEnd('/') + "/",
             apiKey,
             datasetPath.TrimStart('/'),
-            outputRoot);
+            outputRoot,
+            layerTwoKey,
+            layerTwoKeyPath.TrimStart('/'),
+            layerTwoOutputRoot);
     }
 
     private static void LoadDotEnvIfPresent()

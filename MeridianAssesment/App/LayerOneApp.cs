@@ -20,6 +20,7 @@ internal sealed class LayerOneApp
             "help" or "--help" or "-h" => ShowHelp(),
             "health" => await _workflowService.RunHealthAsync(),
             "layer1" => await _workflowService.RunLayerOneAsync(),
+            "layer2" => await _workflowService.RunLayerTwoAsync(),
             _ => UnknownCommand(command)
         };
     }
@@ -30,6 +31,7 @@ internal sealed class LayerOneApp
         Console.WriteLine();
         Console.WriteLine("Commands:");
         Console.WriteLine("  layer1  - run the Layer 1 helper workflow");
+        Console.WriteLine("  layer2  - run the Layer 2 helper workflow");
         Console.WriteLine("  health  - call health endpoint");
         Console.WriteLine("  help    - show this message");
         return 0;
